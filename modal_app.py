@@ -59,19 +59,18 @@ WEB_STATUS_QUERY_PARAM = "message"
 # ---------------------------------------------------------------------------
 
 
-def pcloud_open_session(username: str, password: str):
-    """
-    Open a keep-alive requests.Session and authenticate with pCloud using
-    SHA1 digest authentication.
-
-    All subsequent calls on the returned session reuse the same connection
-    and require no further credentials.
-    """
-    import hashlib
-
+def pcloud_open_session(access_token: str):
+    """Return a session authenticated with a pCloud OAuth access token."""
     import requests
     from requests.adapters import HTTPAdapter
     from urllib3.util.retry import Retry
+
+    access_token = access_token.strip()
+    if not access_token:
+        raise RuntimeError(
+            "Set PCLOUD_ACCESS_TOKEN in the pcloud-credentials Modal secret. "
+            "See the pCloud OAuth setup in README.md."
+        )
 
     session = requests.Session()
     retries = Retry(
@@ -82,40 +81,7 @@ def pcloud_open_session(username: str, password: str):
         raise_on_status=False,
     )
     session.mount(PCLOUD_ENDPOINT, HTTPAdapter(max_retries=retries))
-
-    username_lower_bytes = username.lower().encode("utf-8")
-    password_bytes = password.encode("utf-8")
-
-    # Fetch digest
-    resp = session.get(f"{PCLOUD_ENDPOINT}/getdigest", timeout=30)
-    resp.raise_for_status()
-    data = resp.json()
-    if data.get("result", 0) != 0:
-        raise RuntimeError(f"getdigest failed: {data}")
-    digest = data["digest"]
-
-    digest_bytes = digest.encode("utf-8")
-    inner = hashlib.sha1(username_lower_bytes).hexdigest().encode("utf-8")
-    password_digest = hashlib.sha1(password_bytes + inner + digest_bytes).hexdigest()
-
-    resp = session.get(
-        f"{PCLOUD_ENDPOINT}/userinfo",
-        params={
-            "getauth": 1,
-            "logout": 1,
-            "username": username,
-            "digest": digest,
-            "passworddigest": password_digest,
-        },
-        timeout=30,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-
-    if data.get("result", 0) != 0:
-        raise RuntimeError(f"pCloud auth failed: {data}")
-
-    logger.info("pCloud digest auth successful for %s", username)
+    session.headers["Authorization"] = f"Bearer {access_token}"
     return session
 
 
@@ -155,7 +121,13 @@ def pcloud_sync(
     )
     resp.raise_for_status()
     data = resp.json()
-    if data.get("result", 0) != 0:
+    result = data.get("result", 0)
+    if result in (1000, 2094):
+        raise RuntimeError(
+            f"pCloud rejected the OAuth token (result={result}). Replace PCLOUD_ACCESS_TOKEN "
+            "in the pcloud-credentials Modal secret with a valid token for the Europe data center."
+        )
+    if result != 0:
         raise RuntimeError(
             f"createfolderifnotexists failed for {remote_base_path}: {data}"
         )
@@ -330,7 +302,11 @@ def _render_web_index(message: str | None = None) -> str:
     image=image,
     volumes={VOLUME_PATH: volume},
     timeout=900,
-    secrets=[modal.Secret.from_name("pcloud-credentials")],
+    secrets=[
+        modal.Secret.from_name(
+            "pcloud-credentials", required_keys=["PCLOUD_ACCESS_TOKEN"]
+        )
+    ],
     schedule=modal.Cron("0 19 * * *"),  # 19:00 UTC ≈ 21:00 Europe/Paris (CET)
 )
 def update():
@@ -362,19 +338,17 @@ def update():
     volume.commit()
 
     # 4. Upload to pCloud -------------------------------------------------
-    username = os.environ["PCLOUD_USERNAME"]
-    password = os.environ["PCLOUD_PASSWORD"]
-
+    access_token = os.environ.get("PCLOUD_ACCESS_TOKEN", "")
     removed_articles = readerton.load_removed_articles(base_folder=base_folder)
 
-    session = pcloud_open_session(username, password)
-    pcloud_sync(
-        session=session,
-        local_folder=base_folder,
-        remote_base_path="/Public Folder/readerton",
-        new_rel_paths=new_articles,
-        removed_rel_paths=removed_articles,
-    )
+    with pcloud_open_session(access_token) as session:
+        pcloud_sync(
+            session=session,
+            local_folder=base_folder,
+            remote_base_path="/Public Folder/readerton",
+            new_rel_paths=new_articles,
+            removed_rel_paths=removed_articles,
+        )
 
     logger.info("Readerton update complete.")
 

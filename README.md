@@ -43,7 +43,46 @@ Articles are written to the `articles/` folder.
 
 ## Modal deployment
 
-Set up a Modal secret named `pcloud-credentials` with `PCLOUD_USERNAME` and `PCLOUD_PASSWORD`, then:
+### Authorize Readerton with pCloud
+
+Sign in to [pCloud My Apps](https://docs.pcloud.com/my_apps/) with your Europe-region account and request a new app named `Readerton` for **Personal use**. Select **All folders** and enable **Write access**, because Readerton publishes to your existing `/Public Folder/readerton`, not to an isolated app folder. This grants access to more than the Readerton folder. pCloud must approve the request before the app's client ID and client secret are available.
+
+After approval, run this one-time command from the repo in a private terminal. Open the link it prints, complete any verification and approve Readerton in your browser, then enter the authorization code pCloud displays. This uses pCloud's [authorization code flow](https://docs.pcloud.com/methods/oauth_2.0/authorize.html) without a redirect URI, so you don't need a callback server.
+
+```sh
+uv run python -c '
+from getpass import getpass
+from urllib.parse import urlencode
+
+import requests
+
+client_id = input("pCloud client ID: ").strip()
+query = urlencode({"client_id": client_id, "response_type": "code"})
+print(f"Open in your browser: https://my.pcloud.com/oauth2/authorize?{query}")
+code = getpass("Authorization code shown by pCloud: ").strip()
+client_secret = getpass("pCloud client secret: ").strip()
+
+response = requests.post(
+    "https://eapi.pcloud.com/oauth2_token",
+    data={"client_id": client_id, "client_secret": client_secret, "code": code},
+    timeout=30,
+    allow_redirects=False,
+)
+response.raise_for_status()
+if response.is_redirect:
+    raise SystemExit("Unexpected redirect from the pCloud token endpoint.")
+data = response.json()
+result = data.get("result")
+if result != 0 or not data.get("access_token"):
+    raise SystemExit(f"pCloud token exchange failed (result={result}).")
+print("Set PCLOUD_ACCESS_TOKEN in Modal to this value:")
+print(data["access_token"])
+'
+```
+
+In the Modal environment where you deploy, set `PCLOUD_ACCESS_TOKEN` in the `pcloud-credentials` secret to the printed token. Keep the token private.
+
+### Deploy
 
 ```sh
 # Deploy (or redeploy after changes)
